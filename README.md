@@ -86,7 +86,7 @@ Each line:
 
 ## Changelog
 
-**1.0.0 — 2026-11-29** (first stable release)
+**1.0.0 — 2026-11-29 16:26** (first stable release, published as [release 1.0.0](https://github.com/xianxian-sensen/obsidian-moneyfly/releases/tag/1.0.0))
 
 - Search across every month on the 流水 tab: type part of an item or category, results show a total and open straight into editing.
 
@@ -146,7 +146,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## 更新记录
 
-**1.0.0 — 2026-11-29**（首个正式版）
+**1.0.0 — 2026-11-29 16:26**（首个正式版，发布记录见 [release 1.0.0](https://github.com/xianxian-sensen/obsidian-moneyfly/releases/tag/1.0.0)）
 
 - 流水页加了跨月搜索：打项目或分类的一部分就能搜，结果头显示合计，点一条直接进编辑。
 
