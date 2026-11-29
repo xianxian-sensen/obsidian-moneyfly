@@ -13,7 +13,7 @@
 
 const {
   Plugin, ItemView, Modal, Notice, Setting, PluginSettingTab, MarkdownRenderChild,
-  Platform, moment, normalizePath
+  Platform, moment, normalizePath, setIcon
 } = require('obsidian');
 
 const VIEW_TYPE = 'moneyfly-panel';
@@ -28,7 +28,7 @@ const DEFAULT_SETTINGS = {
   categories: DEFAULT_CATEGORIES.slice(),
   catPrefix: '#',
   recentCount: 8,
-  uiTab: 'record',   // record | report
+  uiTab: 'record',   // record | flow | stats
   editorDay: null,   // 记页选中的日期，空就是今天
   lastCat: '餐饮',   // 上次选的分类，打开时默认选中
   recentItems: [],   // 最近用过的项目名
@@ -120,6 +120,15 @@ function moneyLabel(n, currency) {
   return `${currency == null ? '¥' : currency}${fmtMoney(n)}`;
 }
 
+/** 短一点的金额：¥1.2万 / ¥1299 / ¥12.9 */
+function fmtMoneyShort(n, currency) {
+  const v = Number(n) || 0;
+  const c = currency == null ? '¥' : currency;
+  if (v >= 10000) return `${c}${(v / 10000).toFixed(1)}万`;
+  if (v >= 1000) return `${c}${Math.round(v)}`;
+  return `${c}${Number.isInteger(v) ? v : v.toFixed(1)}`;
+}
+
 /** 新行标准形 */
 function ledgerLine(e, opts) {
   const o = opts || {};
@@ -184,6 +193,46 @@ function replaceLedgerLine(content, raw, next) {
  * 「金额 + 项目」一起打：12.9 一点点 / 一点点 12.9 / ¥12.9 一点点 / 12.9元 一点点
  * 行尾 #分类 会被剥出来。
  */
+/** 输入行开头的日期：今天 / 昨天 / 前天 / 11-28 / 11/28 / 11.28 / 11月28日 / 2026-11-28 */
+function parseDatePrefix(text) {
+  const s = String(text == null ? '' : text);
+  const today = todayKey();
+
+  const rel = /^(今天|昨天|前天)(?:\s+|$)/.exec(s);
+  if (rel) {
+    const delta = rel[1] === '昨天' ? -1 : rel[1] === '前天' ? -2 : 0;
+    return { day: shiftDay(today, delta), rest: s.slice(rel[0].length).trim() };
+  }
+
+  const full = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+|$)/.exec(s);
+  if (full) {
+    const day = `${full[1]}-${pad2(Number(full[2]))}-${pad2(Number(full[3]))}`;
+    return checkDay(day, s.slice(full[0].length).trim());
+  }
+
+  const cn = /^(\d{1,2})月(\d{1,2})日?(?:\s+|$)/.exec(s);
+  if (cn) {
+    const day = `${today.slice(0, 4)}-${pad2(Number(cn[1]))}-${pad2(Number(cn[2]))}`;
+    return checkDay(day, s.slice(cn[0].length).trim());
+  }
+
+  const md = /^(\d{1,2})[-/](\d{1,2})(?:\s+|$)/.exec(s);
+  if (md) {
+    const day = `${today.slice(0, 4)}-${pad2(Number(md[1]))}-${pad2(Number(md[2]))}`;
+    return checkDay(day, s.slice(md[0].length).trim());
+  }
+  return null;
+}
+
+function checkDay(day, rest) {
+  const d = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return { err: '日期不对' };
+  // 把 2 月 31 号这种滚到下个月的情况挡掉
+  if (moment(d).format('YYYY-MM-DD') !== day) return { err: '日期不对' };
+  if (day > todayKey()) return { err: '还没到那天' };
+  return { day, rest };
+}
+
 function parseQuickEntry(text, categories) {
   const raw = String(text == null ? '' : text).trim();
   if (!raw) return { ok: false, err: '写点什么' };
@@ -196,25 +245,59 @@ function parseQuickEntry(text, categories) {
     body = body.slice(0, tagM.index).trim();
   }
 
-  const m = /([¥￥]?)\s*(\d+(?:[.,]\d+)?)\s*(?:元|块)?/.exec(body);
-  if (!m) return { ok: false, err: '金额呢' };
-  const numText = String(m[2]);
-  // 1,299 当千分位；12,5 当小数点
-  const amount = Number(/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(numText)
-    ? numText.replace(/,/g, '')
-    : numText.replace(',', '.'));
+  const dp = parseDatePrefix(body);
+  if (dp && dp.err) return { ok: false, err: dp.err };
+  const day = dp ? dp.day : '';
+  if (dp) body = dp.rest;
+  if (!body) return { ok: false, err: '金额呢' };
+
+  const tokens = body.split(/\s+/).filter(Boolean);
+  const numOf = (txt) => {
+    const t = String(txt).replace(/,/g, '');
+    const v = Number(t.replace(',', '.'));
+    return Number.isFinite(v) ? v : NaN;
+  };
+
+  /* 1. 先找「独立成一个词」的金额：10 孤独摇滚2 / 孤独摇滚2 10 都认 */
+  const hits = [];
+  tokens.forEach((tok, i) => {
+    const m = /^([¥￥]?)(\d+(?:[.,]\d+)?)(元|块)?$/.exec(tok);
+    if (m) hits.push({ i, tok, num: m[2], marked: /^[¥￥]/.test(tok) || /(元|块)$/.test(tok) });
+  });
+
+  let amount = NaN;
+  let item = '';
+  if (hits.length) {
+    const pick = hits.find((h) => h.marked) || hits[0];
+    amount = numOf(pick.num);
+    item = tokens.filter((_, j) => j !== pick.i).join(' ');
+  } else {
+    /* 2. 没有独立词：认带 ¥/元/块 的，或者贴着开头/空白的第一个数字（12.9一点点） */
+    const re = /([¥￥]?)\s*(\d+(?:[.,]\d+)?)\s*(?:元|块)?/g;
+    let m;
+    let chosen = null;
+    while ((m = re.exec(body))) {
+      const before = body.slice(0, m.index);
+      const marked = /[¥￥]/.test(m[0]) || /(元|块)\s*$/.test(m[0]);
+      const atStart = m.index === 0;
+      const afterSpace = /\s$/.test(before);
+      if (marked || atStart || afterSpace) { chosen = m; break; }
+    }
+    if (!chosen) return { ok: false, err: '金额呢' };
+    amount = numOf(chosen[2]);
+    item = `${body.slice(0, chosen.index)} ${body.slice(chosen.index + chosen[0].length)}`
+      .trim().replace(/\s+/g, ' ');
+  }
+
   if (!Number.isFinite(amount) || amount <= 0) return { ok: false, err: '金额不对' };
   if (amount > 100000) return { ok: false, err: '金额太大了' };
-
-  const rest = `${body.slice(0, m.index)} ${body.slice(m.index + m[0].length)}`;
-  const item = rest.trim().replace(/\s+/g, ' ');
+  item = item.trim().replace(/\s+/g, ' ');
   if (!item) return { ok: false, err: '项目写一个' };
 
   if (cat && Array.isArray(categories) && categories.length && categories.indexOf(cat) === -1) {
-    // 输入里写了个还没建的分类：直接用，顺手加进清单
-    return { ok: true, amount, item, cat, catIsNew: true };
+    return { ok: true, amount, item, cat, day, catIsNew: true };
   }
-  return { ok: true, amount, item, cat };
+  return { ok: true, amount, item, cat, day };
 }
 
 /* ---------------- 日期 ---------------- */
@@ -436,7 +519,9 @@ class MoneyFlyPlugin extends Plugin {
     if (this.settings.categories.indexOf(this.settings.lastCat) === -1) {
       this.settings.lastCat = this.settings.categories[0];
     }
-    if (this.settings.uiTab !== 'report') this.settings.uiTab = 'record';
+    if (this.settings.uiTab === 'home') this.settings.uiTab = 'record';
+    if (this.settings.uiTab === 'report') this.settings.uiTab = 'stats';
+    if (['record', 'flow', 'stats'].indexOf(this.settings.uiTab) === -1) this.settings.uiTab = 'record';
   }
 
   async saveSettings() {
@@ -770,13 +855,11 @@ class MoneyFlyPlugin extends Plugin {
   reportDay() {
     const month = this.reportMonth();
     const v = this.settings.reportDay;
-    if (isDayKey(v) && monthOf(v) === month) return v;
-    const t = todayKey();
-    return monthOf(t) === month ? t : `${month}-01`;
+    return isDayKey(v) && monthOf(v) === month ? v : null;
   }
 
   async setTab(tab) {
-    this.settings.uiTab = tab === 'report' ? 'report' : 'record';
+    this.settings.uiTab = ['record', 'flow', 'stats'].indexOf(tab) === -1 ? 'record' : tab;
     await this.saveSettings();
     this.refreshPanels();
   }
@@ -977,11 +1060,65 @@ function renderCatChips(container, plugin, active, onPick) {
 }
 
 /** 预览那句：¥12.90 · 一点点 · #餐饮 */
-function previewText(parsed, cat, currency) {
+function previewText(parsed, cat, currency, refDay) {
   const cur = currency || '¥';
   if (!parsed || !parsed.ok) return (parsed && parsed.err) || '';
   const c = normalizeCategoryName(parsed.cat) || normalizeCategoryName(cat);
-  return `${cur}${fmtMoney(parsed.amount)} · ${parsed.item}${c ? ` · ${c}` : ''}`;
+  const d = parsed.day || refDay || '';
+  const dayPart = d ? `${Number(d.slice(5, 7))}月${Number(d.slice(8, 10))}日 · ` : '';
+  return `${dayPart}${cur}${fmtMoney(parsed.amount)} · ${parsed.item}${c ? ` · ${c}` : ''}`;
+}
+
+/** 空输入时那行提示：记到哪天 */
+function targetDayText(day) {
+  const today = todayKey();
+  const base = `${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日`;
+  if (day === today) return `记到 ${base} · 今天`;
+  if (day === shiftDay(today, -1)) return `记到 ${base} · 昨天`;
+  return `记到 ${base}`;
+}
+
+/** 直接调系统的日期选择器（Android/iOS 都走原生），不支持时返回 false */
+function openNativeDatePicker(day, onPick) {
+  let input;
+  try {
+    input = document.createElement('input');
+    input.type = 'date';
+    input.value = day || todayKey();
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.top = '0';
+    input.style.width = '1px';
+    input.style.height = '1px';
+    input.style.opacity = '0';
+    document.body.appendChild(input);
+  } catch (e) {
+    return false;
+  }
+  let done = false;
+  const finish = (v) => {
+    if (done) return;
+    done = true;
+    window.setTimeout(() => { if (input.parentNode) input.parentNode.removeChild(input); }, 0);
+    const next = isDayKey(v) ? v : null;
+    if (next && onPick) onPick(next);
+  };
+  input.addEventListener('change', () => finish(input.value));
+  input.addEventListener('blur', () => window.setTimeout(() => finish(input.value), 400));
+
+  if (typeof input.showPicker === 'function') {
+    try {
+      input.showPicker();
+      return true;
+    } catch (e) {
+      // 没有用户手势之类，退回下面的兜底
+    }
+  }
+  window.setTimeout(() => {
+    if (input.parentNode) input.parentNode.removeChild(input);
+  }, 60000);
+  try { input.focus(); input.click(); } catch (e) { /* ignore */ }
+  return true;
 }
 
 /* ---------------- 弹窗：记一笔 ---------------- */
@@ -999,9 +1136,11 @@ class QuickAddModal extends Modal {
     contentEl.addClass('mf-modal');
     contentEl.createEl('h3', { text: '记一笔' });
 
-    if (o.backdate) {
-      contentEl.createDiv({ cls: 'mf-modal-day', text: dayLabel(o.day || todayKey()) });
-    }
+    /* 日期直接用原生日期框，不再套一层弹窗 */
+    const dayRow = contentEl.createDiv({ cls: 'mf-modal-row' });
+    dayRow.createSpan({ cls: 'mf-modal-cap', text: '日期' });
+    const dayInput = dayRow.createEl('input', { type: 'date', cls: 'mf-modal-input mf-modal-date' });
+    dayInput.value = o.day || todayKey();
 
     const cats = normCategories(this.plugin.settings.categories);
     let activeCat = normalizeCategoryName(o.cat) || this.plugin.settings.lastCat || cats[0];
@@ -1009,7 +1148,7 @@ class QuickAddModal extends Modal {
     const input = contentEl.createEl('input', {
       type: 'text',
       cls: 'mf-modal-input',
-      attr: { placeholder: '12.9 一点点' }
+      attr: { placeholder: '12.9 一点点，前面可加日期' }
     });
     if (o.text) input.value = o.text;
 
@@ -1037,7 +1176,7 @@ class QuickAddModal extends Modal {
         preview.addClass('is-err');
         ok.disabled = true;
       } else {
-        preview.setText(previewText(p, activeCat, this.plugin.settings.currency));
+        preview.setText(previewText(p, activeCat, this.plugin.settings.currency, dayInput.value || todayKey()));
         preview.removeClass('is-err');
         ok.disabled = false;
       }
@@ -1049,8 +1188,9 @@ class QuickAddModal extends Modal {
       const cat = normalizeCategoryName(p.cat) || normalizeCategoryName(activeCat);
       this.close();
       if (p.catIsNew && cat) await this.plugin.addCategory(cat);
+      const pickedDay = isDayKey(dayInput.value) ? dayInput.value : todayKey();
       await this.plugin.addEntry({
-        day: o.day || todayKey(),
+        day: p.day || pickedDay,
         amount: p.amount,
         item: p.item,
         cat
@@ -1158,15 +1298,9 @@ class DayPickerModal extends Modal {
     contentEl.createEl('h3', { text: '记到哪一天' });
     const cur = this.opts.day || todayKey();
 
-    const quick = contentEl.createDiv({ cls: 'mf-dayquick' });
     const today = todayKey();
-    [['今天', today], ['昨天', shiftDay(today, -1)], ['前天', shiftDay(today, -2)]].forEach(([label, day]) => {
-      const b = quick.createEl('button', { cls: `mf-chip${day === cur ? ' is-on' : ''}`, text: label });
-      b.onclick = async () => { this.close(); await this.opts.onPick(day); };
-    });
-
     const row = contentEl.createDiv({ cls: 'mf-modal-row' });
-    row.createSpan({ cls: 'mf-modal-cap', text: '别的日子' });
+    row.createSpan({ cls: 'mf-modal-cap', text: '日期' });
     const input = row.createEl('input', { type: 'date', cls: 'mf-modal-input' });
     input.value = cur;
 
@@ -1234,23 +1368,136 @@ class CategoryModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
-/* ---------------- 渲染 ---------------- */
+/* 正在打字：输入框里有内容才拦刷新。空输入框不该挡住列表更新 */
+function isTyping(el) {
+  return !!el && /^(INPUT|TEXTAREA)$/.test(el.tagName || '')
+    && String(el.value == null ? '' : el.value).trim() !== '';
+}
 
-function fmtMoneyShort(n, currency) {
-  const v = Number(n) || 0;
-  const c = currency == null ? '¥' : currency;
-  if (v >= 10000) return `${c}${(v / 10000).toFixed(1)}万`;
-  if (v >= 1000) return `${c}${Math.round(v)}`;
-  return `${c}${Number.isInteger(v) ? v : v.toFixed(1)}`;
+/* ---------------- 渲染：卡片式首页 / 流水 / 统计 ---------------- */
+
+const CAT_ICONS = [
+  ['餐饮', 'utensils'], ['奶茶', 'cup-soda'], ['外卖', 'bike'], ['零食', 'cookie'],
+  ['购物', 'shopping-bag'], ['学习', 'book-open'], ['游戏', 'gamepad-2'],
+  ['订阅', 'tv'], ['通讯', 'smartphone'], ['交通', 'bus'], ['医疗', 'heart-pulse'],
+  ['房租', 'house'], ['其他', 'receipt'], ['未分类', 'circle-help']
+];
+
+/** 分类对应的 Lucide 图标名 */
+function iconForCategory(cat) {
+  const c = normalizeCategoryName(cat);
+  if (!c) return 'receipt';
+  for (const pair of CAT_ICONS) {
+    if (c.indexOf(pair[0]) !== -1) return pair[1];
+  }
+  return 'tag';
+}
+
+/** 找到 Obsidian 的 setIcon：模块导出没有就看全局 */
+function resolveSetIcon() {
+  try {
+    if (typeof setIcon === 'function') return setIcon;
+  } catch (e) { /* 没这个导出 */ }
+  const g = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null);
+  if (g && typeof g.setIcon === 'function') return g.setIcon;
+  return null;
+}
+
+/** 把图标画进元素；真拿不到图标就退化成分类的第一个字，绝不打图标名 */
+function paintCategoryIcon(el, cat) {
+  const name = iconForCategory(cat);
+  el.style.color = colorForCategory(cat);
+  const fn = resolveSetIcon();
+  if (fn) {
+    try {
+      fn(el, name);
+      if (el.querySelector && el.querySelector('svg')) return;
+    } catch (e) { /* 往下走兜底 */ }
+  }
+  // 最终兜底：不写字，画一个分类色的小圆点
+  el.empty();
+  el.classList.add('is-dot');
+}
+
+function monthTitle(key) {
+  return `${String(key).slice(0, 4)}年${Number(String(key).slice(5, 7))}月`;
+}
+
+/** 最近几笔：先按日期倒序，同一天后记的在前 */
+function recentEntries(entries, n) {
+  const limit = n || 5;
+  const list = (Array.isArray(entries) ? entries : []).slice();
+  list.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
+  const out = [];
+  for (let i = list.length - 1; i >= 0 && out.length < limit; i--) out.push(list[i]);
+  return out;
+}
+
+/** 按天分组，新的在上面 */
+function groupByDay(entries) {
+  const map = new Map();
+  for (const e of entries) {
+    const g = map.get(e.date) || { day: e.date, total: 0, items: [] };
+    g.total += Number(e.amount) || 0;
+    g.items.push(e);
+    map.set(e.date, g);
+  }
+  return [...map.values()].sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
+}
+
+/* 月份切换条 */
+function renderMonthNav(container, plugin, month, nowMonth) {
+  const nav = container.createDiv({ cls: 'mf-top' });
+  const left = nav.createDiv({ cls: 'mf-topnav' });
+  const prev = left.createEl('button', { cls: 'mf-iconbtn', text: '‹' });
+  prev.onclick = () => plugin.setReportMonth(shiftMonth(month, -1));
+  const label = left.createEl('button', { cls: 'mf-monthbtn', text: monthTitle(month) });
+  label.onclick = () => plugin.setReportMonth(nowMonth);
+  const next = left.createEl('button', { cls: 'mf-iconbtn', text: '›' });
+  next.onclick = () => { if (month < nowMonth) plugin.setReportMonth(shiftMonth(month, 1)); };
+  if (month >= nowMonth) next.addClass('is-off');
+  return nav;
+}
+
+function renderTabs(container, plugin, tab, refresh) {
+  const seg = container.createDiv({ cls: 'mf-seg' });
+  [['record', '记一笔'], ['flow', '流水'], ['stats', '统计']].forEach(([key, label]) => {
+    const b = seg.createEl('button', { text: label, cls: tab === key ? 'is-on' : '' });
+    b.onclick = async () => {
+      await plugin.setTab(key);
+      if (refresh) refresh();
+    };
+  });
+}
+
+/** 一笔交易那行：圆形图标 + 名称/分类 + 金额 */
+function tradeRow(parent, plugin, e) {
+  const cur = plugin.settings.currency;
+  const row = parent.createDiv({ cls: 'mf-trade' });
+  const ic = row.createDiv({ cls: 'mf-ic' });
+  ic.style.background = `color-mix(in srgb, ${colorForCategory(e.cat)} 18%, transparent)`;
+  paintCategoryIcon(ic, e.cat);
+  const main = row.createDiv({ cls: 'mf-trade-main' });
+  main.createSpan({ cls: 'mf-trade-name', text: e.item });
+  main.createSpan({ cls: 'mf-trade-sub', text: `${e.cat || '未分类'} · ${Number(e.date.slice(5, 7))}月${Number(e.date.slice(8, 10))}日` });
+  row.createSpan({ cls: 'mf-trade-amt', text: moneyLabel(e.amount, cur) });
+  row.onclick = () => new EditEntryModal(plugin.app, plugin, e).open();
+  return row;
+}
+
+function emptyState(container, title, sub) {
+  const box = container.createDiv({ cls: 'mf-empty' });
+  box.createDiv({ cls: 'mf-empty-t', text: title });
+  if (sub) box.createDiv({ cls: 'mf-empty-s', text: sub });
+  return box;
 }
 
 async function renderMoneyUI(container, plugin, opts) {
   const o = opts || {};
   const tab = o.tab || plugin.settings.uiTab || 'record';
 
-  // 正在打字就别重建
   const active = document.activeElement;
-  if (active && container.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName)) return;
+  if (isTyping(active) && container.contains(active)) return;
 
   const status = o.status || await plugin.buildStatus();
   const prevScroll = container.scrollTop || 0;
@@ -1264,60 +1511,54 @@ async function renderMoneyUI(container, plugin, opts) {
     close.onclick = () => { plugin.lastWriteError = null; plugin.refreshPanels(); };
   }
 
-  if (!o.compact) {
-    const seg = container.createDiv({ cls: 'mf-seg' });
-    const go = async (target) => {
-      await plugin.setTab(target);
-      if (o.refresh) o.refresh();
-    };
-    [['record', '记一笔'], ['report', '账本']].forEach(([key, label]) => {
-      const b = seg.createEl('button', { text: label, cls: tab === key ? 'is-on' : '' });
-      b.onclick = () => go(key);
-    });
-  }
+  if (!o.compact) renderTabs(container, plugin, tab, o.refresh);
 
-  if (tab === 'report' && !o.compact) {
-    await renderReportPane(container, plugin, o);
-    container.scrollTop = prevScroll;
-    return;
-  }
+  if (tab === 'flow') await renderFlowPane(container, plugin);
+  else if (tab === 'stats') await renderStatsPane(container, plugin, status);
+  else await renderRecordPane(container, plugin, status);
 
-  renderRecordPane(container, plugin, status, o);
   container.scrollTop = prevScroll;
 }
 
-/* ---- 记一笔 ---- */
-
-function renderRecordPane(container, plugin, status, o) {
+/* ---- 记一笔（首页） ---- */
+async function renderRecordPane(container, plugin, status) {
   const day = status.day;
   const today = todayKey();
   const cur = plugin.settings.currency;
 
   /* 日期 + 当天合计 */
-  const bar = container.createDiv({ cls: 'mf-datebar' });
-  const left = bar.createDiv({ cls: 'mf-date' });
-  const dateBtn = left.createEl('button', { cls: 'mf-date-btn', text: dayLabel(day) });
-  dateBtn.onclick = () => new DayPickerModal(plugin.app, plugin, {
-    day,
-    onPick: (d) => plugin.setEditorDay(d)
-  }).open();
+  const head = container.createDiv({ cls: 'mf-top' });
+  const left = head.createDiv({ cls: 'mf-topnav' });
+  const dateBtn = left.createEl('button', { cls: 'mf-monthbtn', text: dayLabel(day) });
+  dateBtn.onclick = () => {
+    const ok = openNativeDatePicker(day, (d) => plugin.setEditorDay(d));
+    if (!ok) {
+      new DayPickerModal(plugin.app, plugin, {
+        day,
+        onPick: (d) => plugin.setEditorDay(d)
+      }).open();
+    }
+  };
   if (day !== today) {
-    const back = left.createEl('button', { cls: 'mf-backtoday', text: '回今天' });
+    const back = left.createEl('button', { cls: 'mf-link', text: '回今天' });
     back.onclick = () => plugin.setEditorDay(today);
   }
+  const total = head.createDiv({ cls: 'mf-rechead-total' });
+  total.createSpan({ cls: 'mf-rechead-num', text: moneyLabel(status.total.total, cur) });
+  total.createSpan({ cls: 'mf-rechead-cap', text: `${status.total.count} 笔` });
 
-  const right = bar.createDiv({ cls: 'mf-total' });
-  right.createSpan({ cls: 'mf-total-num', text: moneyLabel(status.total.total, cur) });
-  right.createSpan({ cls: 'mf-total-cap', text: `${status.total.count} 笔` });
-
-  /* 输入 */
-  const form = container.createDiv({ cls: 'mf-form' });
-  const input = form.createEl('input', {
+  /* 输入：金额 + 项目 + （可选日期） */
+  const entry = container.createDiv({ cls: 'mf-entry' });
+  const input = entry.createEl('input', {
     type: 'text', cls: 'mf-input',
     attr: { placeholder: '12.9 一点点', enterkeyhint: 'done', autocomplete: 'off' }
   });
+  const go = entry.createEl('button', { cls: 'mf-go', text: '记下' });
+
+  const hint = container.createDiv({ cls: 'mf-hint' });
+
   let activeCat = status.lastCat;
-  const chipWrap = form.createDiv({ cls: 'mf-catwrap' });
+  const chipWrap = container.createDiv({ cls: 'mf-catchips' });
   const paintChips = () => {
     chipWrap.empty();
     renderCatChips(chipWrap, plugin, activeCat, (c) => {
@@ -1328,20 +1569,24 @@ function renderRecordPane(container, plugin, status, o) {
   };
   paintChips();
 
-  const preview = form.createDiv({ cls: 'mf-preview' });
-  const go = form.createEl('button', { cls: 'mf-go', text: '记下' });
-
   const parsedNow = () => parseQuickEntry(input.value, normCategories(plugin.settings.categories));
   const update = () => {
     const p = parsedNow();
+    if (!String(input.value || '').trim()) {
+      hint.setText(targetDayText(day));
+      hint.removeClass('is-err');
+      go.disabled = true;
+      go.addClass('is-off');
+      return;
+    }
     if (!p.ok) {
-      preview.setText(p.err);
-      preview.addClass('is-err');
+      hint.setText(p.err);
+      hint.addClass('is-err');
       go.disabled = true;
       go.addClass('is-off');
     } else {
-      preview.setText(previewText(p, activeCat, cur));
-      preview.removeClass('is-err');
+      hint.setText(previewText(p, activeCat, cur, day));
+      hint.removeClass('is-err');
       go.disabled = false;
       go.removeClass('is-off');
     }
@@ -1352,7 +1597,7 @@ function renderRecordPane(container, plugin, status, o) {
     if (!p.ok) { new Notice(p.err); input.focus(); return; }
     const cat = normalizeCategoryName(p.cat) || normalizeCategoryName(activeCat);
     if (p.catIsNew && cat) await plugin.addCategory(cat);
-    const line = await plugin.addEntry({ day, amount: p.amount, item: p.item, cat });
+    const line = await plugin.addEntry({ day: p.day || day, amount: p.amount, item: p.item, cat });
     if (line) {
       input.value = '';
       update();
@@ -1370,36 +1615,14 @@ function renderRecordPane(container, plugin, status, o) {
   go.onclick = submit;
   update();
 
-  /* 最近项目 */
-  if (status.recent.length) {
-    const recent = container.createDiv({ cls: 'mf-recent' });
-    recent.createSpan({ cls: 'mf-recent-cap', text: '最近' });
-    for (const item of status.recent) {
-      const b = recent.createEl('button', { cls: 'mf-chip mf-chip-soft', text: item });
-      b.onclick = () => {
-        input.value = item;
-        input.dispatchEvent(new Event('input'));
-        input.focus();
-      };
-    }
-  }
-
-  /* 当天流水 */
-  const list = container.createDiv({ cls: 'mf-list' });
+  /* 当天的账 */
+  const sec = container.createDiv({ cls: 'mf-sec' });
+  sec.createSpan({ text: day === today ? '今天' : '这一天' });
+  const card = container.createDiv({ cls: 'mf-card mf-trades' });
   if (!status.entries.length) {
-    list.createDiv({ cls: 'mf-empty', text: day === today ? '今天还没记' : '这一天还没有账' });
+    emptyState(card, '还没记', '上面打「金额 + 项目」，按记下');
   } else {
-    for (const e of status.entries) {
-      const row = list.createDiv({ cls: 'mf-row' });
-      const dot = row.createEl('i', { cls: 'mf-dot' });
-      dot.style.background = colorForCategory(e.cat);
-      const main = row.createDiv({ cls: 'mf-row-main' });
-      main.createSpan({ cls: 'mf-row-item', text: e.item });
-      main.createSpan({ cls: 'mf-row-cat', text: e.cat || '未分类' });
-      row.createSpan({ cls: 'mf-row-amt', text: moneyLabel(e.amount, cur) });
-      row.setAttribute('title', `${e.date} ${e.raw}`);
-      row.onclick = () => new EditEntryModal(plugin.app, plugin, e).open();
-    }
+    for (let i = status.entries.length - 1; i >= 0; i--) tradeRow(card, plugin, status.entries[i]);
   }
 
   /* 撤销 */
@@ -1410,120 +1633,91 @@ function renderRecordPane(container, plugin, status, o) {
   });
   undoBtn.disabled = !status.undo;
   undoBtn.onclick = () => plugin.undo();
-  if (o.compact) return;
 }
 
-/* ---- 账本 ---- */
-
-async function renderReportPane(container, plugin, o) {
+/* ---- 流水 ---- */
+async function renderFlowPane(container, plugin) {
   const rep = await plugin.buildReport();
-  const { month, entries, stats } = rep;
   const cur = plugin.settings.currency;
   const nowMonth = moment().format('YYYY-MM');
+  renderMonthNav(container, plugin, rep.month, nowMonth);
 
-  /* 月份切换 */
-  const nav = container.createDiv({ cls: 'mf-monthbar' });
-  const prev = nav.createEl('button', { cls: 'mf-arrow', text: '‹' });
-  prev.onclick = () => plugin.setReportMonth(shiftMonth(month, -1));
-  nav.createSpan({ cls: 'mf-monthlabel', text: monthLabel(month) });
-  const next = nav.createEl('button', { cls: 'mf-arrow', text: '›' });
-  next.onclick = () => { if (month < nowMonth) plugin.setReportMonth(shiftMonth(month, 1)); };
-  if (month >= nowMonth) next.addClass('is-off');
+  const totalLine = container.createDiv({ cls: 'mf-flowtotal' });
+  totalLine.createSpan({ cls: 'mf-flowtotal-cap', text: '本月支出' });
+  totalLine.createSpan({ cls: 'mf-flowtotal-num', text: moneyLabel(rep.stats.total, cur) });
+  totalLine.createSpan({ cls: 'mf-flowtotal-cap', text: `· ${rep.stats.count} 笔` });
 
-  /* 三个数 */
-  const mets = container.createDiv({ cls: 'mf-mets' });
-  const met = (label, value, caption) => {
-    const box = mets.createDiv({ cls: 'mf-met' });
-    box.createSpan({ cls: 'mf-met-cap', text: label });
-    box.createSpan({ cls: 'mf-met-num', text: value });
-    if (caption) box.createSpan({ cls: 'mf-met-sub', text: caption });
-  };
-  met('本月合计', moneyLabel(stats.total, cur), `${stats.count} 笔`);
-  met('有账的天数', String(stats.activeDays), `共 ${monthDays(month).length} 天`);
-  met('日均', moneyLabel(stats.avg, cur), '按有账的天算');
-
-  if (!stats.count) {
-    const empty = container.createDiv({ cls: 'mf-empty mf-empty-big' });
-    empty.setText(month === nowMonth ? '这个月还没记，回「记一笔」' : '这个月没有账');
-    container.scrollTop = o && o.prevScroll ? o.prevScroll : 0;
+  if (!rep.entries.length) {
+    emptyState(container, '这个月还没有账', '回首页按右上角的 ＋ 记一笔');
     return;
   }
 
-  /* 分类环形图 */
-  renderDonut(container, stats, cur);
-
-  /* 每天一根柱 */
-  const barTitle = container.createDiv({ cls: 'mf-secttl' });
-  barTitle.createSpan({ text: '每天花了多少' });
-  renderDayBars(container, plugin, stats, month);
-
-  /* 选中那天的流水 */
-  const day = plugin.reportDay();
-  const dayEntries = entries.filter((e) => e.date === day);
-  const dayHead = container.createDiv({ cls: 'mf-secttl' });
-  dayHead.createSpan({ text: dayLabel(day) });
-  dayHead.createSpan({
-    cls: 'mf-secttl-sub',
-    text: dayEntries.length ? moneyLabel(dayTotals(dayEntries).total, cur) : '没记'
-  });
-  const list = container.createDiv({ cls: 'mf-list' });
-  if (!dayEntries.length) {
-    list.createDiv({ cls: 'mf-empty', text: '这一天没有账' });
-  } else {
-    for (const e of dayEntries) {
-      const row = list.createDiv({ cls: 'mf-row' });
-      const dot = row.createEl('i', { cls: 'mf-dot' });
-      dot.style.background = colorForCategory(e.cat);
-      const main = row.createDiv({ cls: 'mf-row-main' });
-      main.createSpan({ cls: 'mf-row-item', text: e.item });
-      main.createSpan({ cls: 'mf-row-cat', text: e.cat || '未分类' });
-      row.createSpan({ cls: 'mf-row-amt', text: moneyLabel(e.amount, cur) });
-      row.onclick = () => new EditEntryModal(plugin.app, plugin, e).open();
-    }
+  for (const g of groupByDay(rep.entries)) {
+    const head = container.createDiv({ cls: 'mf-dayhead' });
+    head.createSpan({ cls: 'mf-dayhead-t', text: dayLabel(g.day) });
+    head.createSpan({ cls: 'mf-dayhead-v', text: moneyLabel(g.total, cur) });
+    const card = container.createDiv({ cls: 'mf-card mf-trades' });
+    for (const e of g.items) tradeRow(card, plugin, e);
   }
 }
 
-function renderDonut(container, stats, currency) {
-  const parts = topParts(stats.cats, 6);
-  const total = stats.total;
-  const wrap = container.createDiv({ cls: 'mf-donut-wrap' });
+/* ---- 统计 ---- */
+async function renderStatsPane(container, plugin, status) {
+  const rep = await plugin.buildReport();
+  const cur = plugin.settings.currency;
+  const stats = rep.stats;
+  const nowMonth = moment().format('YYYY-MM');
+  renderMonthNav(container, plugin, rep.month, nowMonth);
 
-  const cx = 56;
-  const cy = 56;
-  const r = 42;
-  const sw = 15;
-  const C = 2 * Math.PI * r;
-  let off = 0;
-  let circles = '';
-  for (const p of parts) {
-    const share = total ? p.sum / total : 0;
-    const len = share * C;
-    circles += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${escapeXml(colorForCategory(p.cat))}" `
-      + `stroke-width="${sw}" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" `
-      + `stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})">`
-      + `<title>${escapeXml(p.cat)} ${fmtMoney(p.sum)}（${fmtPct(share)}）</title></circle>`;
-    off += len;
+  const hero = container.createDiv({ cls: 'mf-card mf-hero' });
+  hero.createDiv({ cls: 'mf-hero-cap', text: '本月支出' });
+  hero.createDiv({ cls: 'mf-hero-num', text: moneyLabel(stats.total, cur) });
+  const row = hero.createDiv({ cls: 'mf-hero-row' });
+  const cell = (cap, val) => {
+    const c = row.createDiv({ cls: 'mf-hero-cell' });
+    c.createSpan({ cls: 'mf-hero-cell-cap', text: cap });
+    c.createSpan({ cls: 'mf-hero-cell-val', text: val });
+  };
+  cell('今天', moneyLabel(status ? status.todayTotal.total : 0, cur));
+  cell('笔数', String(stats.count));
+  cell('日均', moneyLabel(stats.avg, cur));
+
+  if (!stats.count) {
+    emptyState(container, rep.month === nowMonth ? '这个月还没记' : '这个月没有账', '数据攒起来这里才有图');
+    return;
   }
-  const donut = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  donut.setAttribute('class', 'mf-donut');
-  donut.setAttribute('width', '112');
-  donut.setAttribute('height', '112');
-  donut.setAttribute('viewBox', '0 0 112 112');
-  donut.innerHTML = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(148,163,184,.16)" stroke-width="${sw}"/>`
-    + circles
-    + `<text x="${cx}" y="${cy - 1}" text-anchor="middle" class="mf-donut-num">${escapeXml(fmtMoneyShort(total, currency))}</text>`
-    + `<text x="${cx}" y="${cy + 13}" text-anchor="middle" class="mf-donut-cap">合计</text>`;
-  wrap.appendChild(donut);
 
-  const legend = wrap.createDiv({ cls: 'mf-legend' });
-  const rows = stats.cats.length > 7 ? topParts(stats.cats, 8) : stats.cats;
-  for (const p of rows) {
-    const row = legend.createDiv({ cls: 'mf-leg' });
-    const dot = row.createEl('i');
-    dot.style.background = colorForCategory(p.cat);
-    row.createSpan({ cls: 'mf-leg-nm', text: p.cat });
-    row.createSpan({ cls: 'mf-leg-pct', text: fmtPct(pctOf(p.sum, total)) });
-    row.createSpan({ cls: 'mf-leg-vl', text: moneyLabel(p.sum, currency) });
+  const catCard = container.createDiv({ cls: 'mf-card mf-catcard' });
+  for (const p of topParts(stats.cats, 6)) {
+    const catRow = catCard.createDiv({ cls: 'mf-catrow' });
+    const ic = catRow.createDiv({ cls: 'mf-ic' });
+    ic.style.background = `color-mix(in srgb, ${colorForCategory(p.cat)} 18%, transparent)`;
+    paintCategoryIcon(ic, p.cat);
+    const mid = catRow.createDiv({ cls: 'mf-catmid' });
+    const line = mid.createDiv({ cls: 'mf-catline' });
+    line.createSpan({ cls: 'mf-catname', text: p.cat });
+    line.createSpan({ cls: 'mf-catamt', text: moneyLabel(p.sum, cur) });
+    line.createSpan({ cls: 'mf-catpct', text: fmtPct(pctOf(p.sum, stats.total)) });
+    const bar = mid.createDiv({ cls: 'mf-prog' });
+    const fill = bar.createDiv({ cls: 'mf-prog-fill' });
+    fill.style.width = `${Math.max(3, pctOf(p.sum, stats.total) * 100)}%`;
+    fill.style.background = colorForCategory(p.cat);
+  }
+
+  const sec = container.createDiv({ cls: 'mf-sec' });
+  sec.createSpan({ text: '每天' });
+  sec.createSpan({ cls: 'mf-sec-sub', text: '点一根看那天' });
+  const barCard = container.createDiv({ cls: 'mf-card' });
+  renderDayBars(barCard, plugin, stats, rep.month);
+
+  const day = plugin.reportDay();
+  const dayEntries = day ? rep.entries.filter((e) => e.date === day) : [];
+  if (day && dayEntries.length) {
+    const head = container.createDiv({ cls: 'mf-sec' });
+    head.createSpan({ text: dayLabel(day) });
+    head.createSpan({ cls: 'mf-sec-sub', text: moneyLabel(dayTotals(dayEntries).total, cur) });
+    const card = container.createDiv({ cls: 'mf-card mf-trades' });
+    for (const e of dayEntries) tradeRow(card, plugin, e);
   }
 }
 
@@ -1531,16 +1725,22 @@ function renderDayBars(container, plugin, stats, month) {
   const byDay = new Map(stats.days.map((d) => [d.day, d.sum]));
   const max = stats.days.reduce((a, d) => Math.max(a, d.sum), 0) || 1;
   const sel = plugin.reportDay();
+  const days = monthDays(month);
   const wrap = container.createDiv({ cls: 'mf-bars' });
-  for (const day of monthDays(month)) {
+  for (const day of days) {
     const sum = byDay.get(day) || 0;
+    const num = Number(day.slice(8));
     const cell = wrap.createDiv({ cls: `mf-bar${day === sel ? ' is-sel' : ''}` });
-    cell.setAttribute('title', `${day} ${moneyLabel(sum, plugin.settings.currency)}`);
+    cell.setAttribute('title', `${num} 日 ${moneyLabel(sum, plugin.settings.currency)}`);
     const track = cell.createDiv({ cls: 'mf-bar-track' });
     const fill = track.createDiv({ cls: 'mf-bar-fill' });
-    fill.style.height = sum ? `${Math.max(8, (sum / max) * 100)}%` : '2px';
-    if (!sum) fill.style.opacity = '.18';
-    cell.createSpan({ cls: 'mf-bar-num', text: String(Number(day.slice(8))) });
+    fill.style.height = sum ? `${Math.max(6, (sum / max) * 100)}%` : '2px';
+    if (!sum) fill.style.opacity = '.12';
+    if (num === 1 || num % 5 === 0 || day === days[days.length - 1]) {
+      cell.createSpan({ cls: 'mf-bar-num', text: String(num) });
+    } else {
+      cell.createSpan({ cls: 'mf-bar-num', text: '' });
+    }
     cell.onclick = () => plugin.setReportDay(day === sel ? null : day);
   }
 }
@@ -1565,7 +1765,7 @@ class MoneyFlyView extends ItemView {
 
   async refresh() {
     const active = document.activeElement;
-    if (active && this.contentEl.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName)) {
+    if (isTyping(active) && this.contentEl.contains(active)) {
       this._lastKey = '';
       return;
     }
@@ -1580,15 +1780,10 @@ class MoneyFlyView extends ItemView {
       cat: status.lastCat,
       cats: status.cats.join(',')
     };
-    let key;
-    if (tab === 'report') {
-      const rep = await this.plugin.buildReport();
-      extra.month = rep.month;
-      extra.reportDay = this.plugin.reportDay();
-      key = `${statusKey({ entries: rep.entries }, extra)}\u0003${rep.stats.count}:${fmtMoney(rep.stats.total)}`;
-    } else {
-      key = statusKey(status, extra);
-    }
+    const rep = await this.plugin.buildReport();
+    extra.month = rep.month;
+    if (tab === 'stats') extra.reportDay = this.plugin.reportDay();
+    const key = `${statusKey({ entries: rep.entries }, extra)}\u0003${rep.stats.count}:${fmtMoney(rep.stats.total)}`;
     if (key === this._lastKey && this.contentEl.firstChild) return;
     this._lastKey = key;
 
@@ -1693,21 +1888,9 @@ class MoneyFlySettingTab extends PluginSettingTab {
         });
       });
 
-    new Setting(containerEl)
-      .setName('最近项目显示几个')
-      .setDesc('记完一笔，项目名会进「最近」那一排，点一下就能复用')
-      .addText((t) => t.setValue(String(this.plugin.settings.recentCount))
-        .onChange(async (v) => {
-          const n = parseInt(v, 10);
-          if (Number.isFinite(n) && n > 0 && n <= 16) {
-            this.plugin.settings.recentCount = n;
-            await this.plugin.saveSettings();
-            this.plugin.refreshPanels();
-          }
-        }));
-
     const hint = containerEl.createDiv({ cls: 'mf-setting-hint' });
     hint.createEl('p', { text: '格式：- 2026-11-29  一点点  ¥12.90  #餐饮；老行没有分类标签就按「未分类」算。' });
+hint.createEl('p', { text: '面板右上角的 ＋ 记一笔，输入框里可以带日期：11-28 12.9 一点点。' });
     hint.createEl('p', { text: '外部一步记账：obsidian://moneyfly?amount=12.9&item=一点点&cat=餐饮' });
     hint.createEl('p', { text: '在任意笔记里写一行 ```moneyfly 就能内嵌这个面板。' });
   }
@@ -1729,6 +1912,7 @@ MoneyFlyPlugin.__internals = {
   removeLedgerLine,
   replaceLedgerLine,
   parseQuickEntry,
+  parseDatePrefix,
   dayLabel,
   monthLabel,
   shiftDay,
@@ -1742,7 +1926,12 @@ MoneyFlyPlugin.__internals = {
   colorForCategory,
   statusKey,
   fmtMoneyShort,
-  previewText
+  previewText,
+  targetDayText,
+  monthTitle,
+  iconForCategory,
+  recentEntries,
+  groupByDay
 };
 
 module.exports = MoneyFlyPlugin;

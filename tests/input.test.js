@@ -93,11 +93,102 @@ test('小程序里的千分位逗号也认', () => {
   assert.equal(r.amount, 1299);
 });
 
-test('预览那句话', () => {
+test('项目名里带数字：金额在前', () => {
+  const r = ok('10  孤独摇滚2');
+  assert.equal(r.amount, 10);
+  assert.equal(r.item, '孤独摇滚2');
+});
+
+test('项目名里带数字：金额在后也不会认错', () => {
+  const r = ok('孤独摇滚2 10');
+  assert.equal(r.amount, 10);
+  assert.equal(r.item, '孤独摇滚2');
+});
+
+test('项目名里带数字、和金额黏在一起', () => {
+  const r = ok('10孤独摇滚2');
+  assert.equal(r.amount, 10);
+  assert.equal(r.item, '孤独摇滚2');
+});
+
+test('项目中间夹着数字（买了 2 杯）', () => {
+  const r = ok('买2杯奶茶 12');
+  assert.equal(r.amount, 12);
+  assert.equal(r.item, '买2杯奶茶');
+});
+
+test('只有一个带数字的项目名：当成没填金额', () => {
+  const r = T.parseQuickEntry('孤独摇滚2', CATS);
+  assert.equal(r.ok, false);
+  assert.equal(r.err, '金额呢');
+});
+
+test('预览那句话：永远带日期', () => {
   const r = ok('12.9 一点点 #餐饮');
-  assert.equal(T.previewText(r, '餐饮', '¥'), '¥12.90 · 一点点 · 餐饮');
+  assert.equal(T.previewText(r, '餐饮', '¥', '2026-11-29'), '11月29日 · ¥12.90 · 一点点 · 餐饮');
   const noCat = T.parseQuickEntry('12.9 一点点', CATS);
-  assert.equal(T.previewText(noCat, '餐饮', '¥'), '¥12.90 · 一点点 · 餐饮');
-  assert.equal(T.previewText(noCat, '', '¥'), '¥12.90 · 一点点');
+  assert.equal(T.previewText(noCat, '餐饮', '¥', '2026-11-29'), '11月29日 · ¥12.90 · 一点点 · 餐饮');
+  assert.equal(T.previewText(noCat, '', '¥', '2026-11-29'), '11月29日 · ¥12.90 · 一点点');
   assert.equal(T.previewText({ ok: false, err: '金额呢' }, '', '¥'), '金额呢');
+});
+
+test('开头写日期：11-28', () => {
+  const r = ok('11-28 12.9 一点点');
+  assert.equal(r.day, '2026-11-28');
+  assert.equal(r.amount, 12.9);
+  assert.equal(r.item, '一点点');
+});
+
+test('日期也认 11/28、11月28日、完整年月日', () => {
+  assert.equal(ok('11/28 12.9 x').day, '2026-11-28');
+  assert.equal(ok('11月28日 12.9 x').day, '2026-11-28');
+  assert.equal(ok('2026-11-28 12.9 x').day, '2026-11-28');
+});
+
+test('昨天、前天、今天当日期', () => {
+  const T2 = T;
+  assert.equal(ok('昨天 12.9 买菜').day, T2.shiftDay(T2.parseQuickEntry('今天 1 x', CATS).day, -1));
+  assert.equal(ok('前天 12.9 买菜').day, T2.shiftDay(T2.parseQuickEntry('今天 1 x', CATS).day, -2));
+});
+
+test('没写日期就不带 day 字段', () => {
+  const r = ok('12.9 一点点');
+  assert.equal(r.day, '');
+});
+
+test('未来的日子不让记', () => {
+  const r = T.parseQuickEntry('12-05 12.9 x', CATS);
+  assert.equal(r.ok, false);
+  assert.equal(r.err, '还没到那天');
+});
+
+test('不存在的日子（2 月 31）挡住', () => {
+  const r = T.parseQuickEntry('2-31 12.9 x', CATS);
+  assert.equal(r.ok, false);
+  assert.equal(r.err, '日期不对');
+});
+
+test('只有日期没金额', () => {
+  const r = T.parseQuickEntry('11-28', CATS);
+  assert.equal(r.ok, false);
+  assert.equal(r.err, '金额呢');
+});
+
+test('纯数字不会被当成日期', () => {
+  const r = ok('10 孤独摇滚2');
+  assert.equal(r.day, '');
+  assert.equal(r.amount, 10);
+});
+
+test('输入里写了日期，预览就用那个日期', () => {
+  const r = ok('11-28 12.9 一点点 #餐饮');
+  assert.equal(T.previewText(r, '餐饮', '¥', '2026-11-29'), '11月28日 · ¥12.90 · 一点点 · 餐饮');
+  assert.equal(T.previewText(r, '餐饮', '¥', '2026-11-28'), '11月28日 · ¥12.90 · 一点点 · 餐饮');
+});
+
+test('空输入时那行提示说清楚记到哪天', () => {
+  const today = T.parseQuickEntry('今天 1 x', CATS).day;
+  assert.equal(T.targetDayText(today), `记到 ${Number(today.slice(5, 7))}月${Number(today.slice(8, 10))}日 · 今天`);
+  assert.equal(T.targetDayText(T.shiftDay(today, -1)), `记到 ${Number(T.shiftDay(today, -1).slice(5, 7))}月${Number(T.shiftDay(today, -1).slice(8, 10))}日 · 昨天`);
+  assert.equal(T.targetDayText('2026-10-08'), '记到 10月8日');
 });

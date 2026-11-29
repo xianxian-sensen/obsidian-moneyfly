@@ -1,7 +1,7 @@
 {
   "id": "moneyfly",
   "name": "MoneyFly",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minAppVersion": "1.4.0",
   "description": "A one-line expense tracker: type the amount and what you bought, tap once, and the entry lands in your monthly ledger as plain text",
   "author": "xianxian-sensen",

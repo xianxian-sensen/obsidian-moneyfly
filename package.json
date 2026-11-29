@@ -1,6 +1,6 @@
 {
   "name": "obsidian-moneyfly",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "A one-line expense tracker for Obsidian",
   "scripts": {
