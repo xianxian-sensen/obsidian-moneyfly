@@ -84,6 +84,22 @@ Each line:
 - **撤销上一步**
 - **测试写入（写一行再删掉）**
 
+## Changelog
+
+**Unreleased**
+
+- Search across every month on the 流水 tab: type part of an item or category, results show a total and open straight into editing.
+
+**0.1.1 — 2026-11-29**
+
+- Redesigned to Apple's type scale with 44 pt targets, segmented control, Lucide line icons (colour dot as fallback), and cards.
+- Date can be typed at the start of the input (`11-28`, `昨天`, `前天`, `2026-11-28`); tapping the date opens the system date picker.
+- Merged the old home page into 记一笔, and dropped the duplicate donut from the statistics tab.
+
+**0.1.0 — 2026-11-29**
+
+- First release: one input for amount and item, categories as chips, three tabs (记一笔 / 流水 / 统计), backdate, undo (10 steps), cross-month files, plain-text lines with a trailing `#category`.
+
 ## Development
 
 There is no build step: `main.js` is the plugin itself, written in plain CommonJS.
@@ -127,3 +143,20 @@ MIT — see [LICENSE](LICENSE).
 - **省电**：不起任何定时器，数据没变就不重绘，月度文件按修改时间缓存
 
 数据全是纯 Markdown，卸载插件也能读。
+
+## 更新记录
+
+**未发布**
+
+- 流水页加了跨月搜索：打项目或分类的一部分就能搜，结果头显示合计，点一条直接进编辑。
+
+**0.1.1 — 2026-11-29**
+
+- 界面按苹果字阶重做：可点区 ≥44pt、分段控件、Lucide 线性图标（取不到图标名时退回分类色小圆点）、卡片式排版。
+- 输入框开头可以直接写日期（`11-28`、`昨天`、`前天`、`2026-11-28`）；点顶部日期直接调系统日历。
+- 首页并进「记一笔」，统计页去掉和首页重复的环形图。
+
+**0.1.0 — 2026-11-29**
+
+- 第一个版本：一根输入框记金额和项目、分类 chip、三页签（记一笔／流水／统计）、补记、撤销 10 步、跨月自动进对应文件、行尾 `#分类` 的纯文本记录。
+
