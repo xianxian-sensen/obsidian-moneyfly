@@ -13,8 +13,9 @@ function makeVault(seed) {
   const vault = {
     files,
     getAbstractFileByPath(p) { return files.get(p) || null; },
+    getFiles() { return [...files.values()]; },
     async create(p, content) {
-      const f = { path: p, _c: content || '', stat: { mtime: ++clock, size: (content || '').length } };
+      const f = { path: p, name: p.split('/').pop(), _c: content || '', stat: { mtime: ++clock, size: (content || '').length } };
       files.set(p, f);
       return f;
     },
@@ -34,7 +35,7 @@ function makeVault(seed) {
     }
   };
   for (const [path, content] of Object.entries(seed || {})) {
-    files.set(path, { path, _c: content, stat: { mtime: ++clock, size: content.length } });
+    files.set(path, { path, name: path.split('/').pop(), _c: content, stat: { mtime: ++clock, size: content.length } });
   }
   vault.folder = folder;
   return vault;
@@ -207,4 +208,25 @@ test('测试写入：写完自己删掉，不留痕', async () => {
   await p.testWrite();
   assert.equal(vault.files.get(PATH)._c, '');
   assert.equal(p.undoStack.length, 0);
+});
+
+test('跨月搜索：项目和分类都能搜，金额合计对', async () => {
+  const vault = makeVault({
+    '记录/账本/2026-11.md': '- 2026-11-14  谷子  ¥25.00  #游戏\n',
+    '记录/账本/2026-10.md': '- 2026-10-18  谷子  ¥18.00  #游戏\n- 2026-10-01  话费  ¥29.94  #通讯\n'
+  });
+  const p = makePlugin(vault);
+  const r = await p.searchEntries('谷子');
+  assert.equal(r.count, 2);
+  assert.equal(r.total, 43);
+  assert.equal(r.matches[0].date, '2026-11-14');
+  assert.equal((await p.searchEntries('通讯')).count, 1);
+  assert.equal((await p.searchEntries('  ')).count, 0);
+});
+
+test('搜索不认大小写，也不认空查询', async () => {
+  const vault = makeVault({ '记录/账本/2026-11.md': '- 2026-11-29  DeepSeek充值  ¥10.00\n' });
+  const p = makePlugin(vault);
+  assert.equal((await p.searchEntries('deepseek')).count, 1);
+  assert.equal((await p.searchEntries('')).count, 0);
 });

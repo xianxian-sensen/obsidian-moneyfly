@@ -466,6 +466,7 @@ class MoneyFlyPlugin extends Plugin {
     this.undoStack = [];
     this.lastWriteError = null;
     this._cache = new Map();
+    this._search = '';
     this._refreshTimer = null;
 
     this.registerView(VIEW_TYPE, (leaf) => new MoneyFlyView(leaf, this));
@@ -605,6 +606,44 @@ class MoneyFlyPlugin extends Plugin {
     this._cache.set(monthKey, rec);
     while (this._cache.size > 12) this._cache.delete(this._cache.keys().next().value);
     return rec;
+  }
+
+  /** 账本文件夹里所有月份文件，新的在前 */
+  ledgerFiles() {
+    const folder = this.ledgerFolder();
+    const all = typeof this.app.vault.getFiles === 'function' ? this.app.vault.getFiles() : [];
+    return all
+      .filter((f) => {
+        const name = f.name || String(f.path || '').split('/').pop();
+        return f.path && f.path.startsWith(`${folder}/`) && /^\d{4}-\d{2}\.md$/.test(name);
+      })
+      .sort((a, b) => {
+        const an = a.name || String(a.path).split('/').pop();
+        const bn = b.name || String(b.path).split('/').pop();
+        return an < bn ? 1 : an > bn ? -1 : 0;
+      });
+  }
+
+  /** 所有月份的账，按日期新的在前 */
+  async readAllEntries() {
+    const out = [];
+    for (const f of this.ledgerFiles()) {
+      const name = f.name || String(f.path).split('/').pop();
+      const rec = await this.readMonth(name.replace(/\.md$/, ''));
+      for (const e of rec.entries) out.push(e);
+    }
+    return out;
+  }
+
+  /** 搜项目名和分类，跨所有月份 */
+  async searchEntries(query, limit) {
+    const q = String(query == null ? '' : query).trim().toLowerCase();
+    if (!q) return { matches: [], total: 0, count: 0 };
+    const all = await this.readAllEntries();
+    const hits = all.filter((e) => `${e.item} ${e.cat || ''}`.toLowerCase().indexOf(q) !== -1);
+    hits.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1));
+    const total = hits.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    return { matches: hits.slice(0, limit || 80), total, count: hits.length };
   }
 
   async readDay(day) {
@@ -1393,6 +1432,18 @@ function iconForCategory(cat) {
   return 'tag';
 }
 
+/** 画一个图标，取不到就留空（不写字） */
+function paintIcon(el, name) {
+  const fn = resolveSetIcon();
+  if (fn) {
+    try {
+      fn(el, name);
+      if (el.querySelector && el.querySelector('svg')) return;
+    } catch (e) { /* 留空 */ }
+  }
+  el.setText('');
+}
+
 /** 找到 Obsidian 的 setIcon：模块导出没有就看全局 */
 function resolveSetIcon() {
   try {
@@ -1642,23 +1693,73 @@ async function renderFlowPane(container, plugin) {
   const nowMonth = moment().format('YYYY-MM');
   renderMonthNav(container, plugin, rep.month, nowMonth);
 
-  const totalLine = container.createDiv({ cls: 'mf-flowtotal' });
+  /* 搜索：跨所有月份 */
+  const search = container.createDiv({ cls: 'mf-search' });
+  const searchIc = search.createDiv({ cls: 'mf-search-ic' });
+  paintIcon(searchIc, 'search');
+  const input = search.createEl('input', {
+    type: 'search', cls: 'mf-search-input',
+    attr: { placeholder: '搜项目或分类，跨所有月份', autocomplete: 'off', enterkeyhint: 'search' }
+  });
+  input.value = plugin._search || '';
+
+  const results = container.createDiv({ cls: 'mf-search-results' });
+  const monthBox = container.createDiv({ cls: 'mf-flowbox' });
+
+  const runSearch = async () => {
+    const q = input.value.trim();
+    plugin._search = q;
+    if (!q) {
+      results.style.display = 'none';
+      monthBox.style.display = '';
+      return;
+    }
+    monthBox.style.display = 'none';
+    results.style.display = '';
+    const r = await plugin.searchEntries(q);
+    results.empty();
+    const head = results.createDiv({ cls: 'mf-search-head' });
+    head.createSpan({ text: `${r.count} 笔` });
+    head.createSpan({ text: moneyLabel(r.total, cur) });
+    if (!r.count) {
+      emptyState(results, '没搜到', '换个词，比如「湿巾」「会员」');
+      return;
+    }
+    const card = results.createDiv({ cls: 'mf-card mf-trades' });
+    for (const e of r.matches) tradeRow(card, plugin, e);
+    if (r.count > r.matches.length) {
+      results.createDiv({ cls: 'mf-search-more', text: `只显示最近的 ${r.matches.length} 笔` });
+    }
+  };
+
+  let timer = null;
+  input.addEventListener('input', () => {
+    if (timer) window.clearTimeout(timer);
+    timer = window.setTimeout(runSearch, 160);
+  });
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); runSearch(); }
+  });
+
+  /* 本月流水 */
+  const totalLine = monthBox.createDiv({ cls: 'mf-flowtotal' });
   totalLine.createSpan({ cls: 'mf-flowtotal-cap', text: '本月支出' });
   totalLine.createSpan({ cls: 'mf-flowtotal-num', text: moneyLabel(rep.stats.total, cur) });
   totalLine.createSpan({ cls: 'mf-flowtotal-cap', text: `· ${rep.stats.count} 笔` });
 
   if (!rep.entries.length) {
-    emptyState(container, '这个月还没有账', '回首页按右上角的 ＋ 记一笔');
-    return;
+    emptyState(monthBox, '这个月还没有账', '回「记一笔」记第一笔');
+  } else {
+    for (const g of groupByDay(rep.entries)) {
+      const head = monthBox.createDiv({ cls: 'mf-dayhead' });
+      head.createSpan({ cls: 'mf-dayhead-t', text: dayLabel(g.day) });
+      head.createSpan({ cls: 'mf-dayhead-v', text: moneyLabel(g.total, cur) });
+      const card = monthBox.createDiv({ cls: 'mf-card mf-trades' });
+      for (const e of g.items) tradeRow(card, plugin, e);
+    }
   }
 
-  for (const g of groupByDay(rep.entries)) {
-    const head = container.createDiv({ cls: 'mf-dayhead' });
-    head.createSpan({ cls: 'mf-dayhead-t', text: dayLabel(g.day) });
-    head.createSpan({ cls: 'mf-dayhead-v', text: moneyLabel(g.total, cur) });
-    const card = container.createDiv({ cls: 'mf-card mf-trades' });
-    for (const e of g.items) tradeRow(card, plugin, e);
-  }
+  runSearch();
 }
 
 /* ---- 统计 ---- */
